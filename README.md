@@ -35,6 +35,41 @@
 
 Импортируйте репозиторий в Vercel, выберите Next.js и добавьте серверную переменную `GROQ_API_KEY` и собственный случайный `SESSION_SECRET`. Затем создайте deployment. При отсутствии API-ключа сайт остаётся доступным в демо-режиме.
 
+## Sprinthost: обычный виртуальный хостинг
+
+Приложение использует серверный API и должно работать как Node.js-приложение. На виртуальном хостинге Sprinthost Node.js запускается через Passenger, поэтому для него добавлен `server.js`. Укажите Node.js 22 или новее в панели Sprinthost → «Сайты» → «Веб-серверы».
+
+Порядок настройки:
+
+1. Подключитесь к аккаунту по SSH и клонируйте репозиторий **вне** `public_html`, например в `~/apps/alex23-ai`:
+
+   ```sh
+   mkdir -p ~/apps
+   cd ~/apps
+   git clone https://github.com/Crustensen/AI_Dip.git alex23-ai
+   cd alex23-ai
+   ```
+
+2. Установите зависимости и соберите приложение, используя установленную на Sprinthost версию npm (например, `npm22`):
+
+   ```sh
+   npm22 install
+   npm22 run build
+   ```
+
+3. Создайте файл `~/apps/alex23-ai/.env.production` с `GROQ_API_KEY` и `SESSION_SECRET`. Не отправляйте этот файл в GitHub и не добавляйте ключ в `.htaccess`. Ограничьте доступ к файлу командой `chmod 600 ~/apps/alex23-ai/.env.production`.
+
+4. Скопируйте `sprinthost.htaccess.example` в домен `public_html/.htaccess`. Замените `SPRINTHOST_LOGIN` на логин аккаунта Sprinthost. Папка приложения должна оставаться вне `public_html`.
+
+5. Создайте `tmp` в папке приложения и перезапускайте приложение после сборки командой:
+
+   ```sh
+   mkdir -p ~/apps/alex23-ai/tmp
+   touch ~/apps/alex23-ai/tmp/restart.txt
+   ```
+
+Публичный адрес задаётся доменом, привязанным к каталогу `public_html`. Сборка и запуск зависят от ограничений конкретного тарифа; если сборка Next.js упирается в лимит памяти/CPU или Passenger не стартует приложение, понадобится уточнить ограничения у поддержки Sprinthost или перейти на VDS.
+
 Картинки маскота можно добавить в `public/images/` под именами `alex-neutral.png`, `alex-friendly.png`, `alex-thinking.png`, `alex-curious.png`, `alex-concerned.png` и `alex-happy.png`. До их добавления сайт показывает CSS-иллюстрацию Алекса.
 
 ## Временные сессии и приватность

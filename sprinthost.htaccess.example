@@ -1,0 +1,8 @@
+# Place this file as .htaccess in the domain's public_html directory.
+# Replace both placeholders with the real account login and application path.
+PassengerStartupFile server.js
+PassengerResolveSymlinksInDocumentRoot on
+Require all granted
+PassengerAppType node
+PassengerAppRoot /home/SPRINTHOST_LOGIN/apps/alex23-ai
+Options -MultiViews
