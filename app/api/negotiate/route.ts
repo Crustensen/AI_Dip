@@ -109,9 +109,13 @@ function clientIpKey(request: NextRequest) {
 function jsonError(status: number, error: string) {
   return NextResponse.json({ error }, { status, headers: { 'Cache-Control': 'no-store' } });
 }
-function setSessionCookie(response: NextResponse, id: string, ipKey: string) {
+function requestUsesHttps(request: NextRequest) {
+  const forwardedProto = request.headers.get('x-forwarded-proto')?.split(',')[0].trim().toLowerCase();
+  return forwardedProto ? forwardedProto === 'https' : request.nextUrl.protocol === 'https:';
+}
+function setSessionCookie(response: NextResponse, id: string, ipKey: string, secure: boolean) {
   response.cookies.set(SESSION_COOKIE, signSessionCookie(id, ipKey), {
-    httpOnly: true, secure: process.env.NODE_ENV === 'production', sameSite: 'lax',
+    httpOnly: true, secure, sameSite: 'lax',
     path: '/', maxAge: Math.floor(SESSION_TTL_MS / 1000),
   });
 }
@@ -309,19 +313,19 @@ export async function POST(request: NextRequest) {
           job.expiresAt = Date.now() + 5 * 60_000;
         });
       const response = NextResponse.json({ jobId, status: 'pending' }, { status: 202, headers: { 'Cache-Control': 'no-store' } });
-      setSessionCookie(response, session.id, ipKey);
+      setSessionCookie(response, session.id, ipKey, requestUsesHttps(request));
       return response;
     }
     const result = (await modelReply(turns, session.country, session.style, session.progress, session.mode, session.topic)) ?? { ...demoReply(session, userMessage), demo: true };
     const response = NextResponse.json(finishTurn(session, userMessage, result), { headers: { 'Cache-Control': 'no-store' } });
-    setSessionCookie(response, session.id, ipKey);
+    setSessionCookie(response, session.id, ipKey, requestUsesHttps(request));
     return response;
   } catch (error) {
     // Keep the session alive so a transient provider error can be retried.
     touch(session);
     const message = error instanceof Error ? error.message : 'Сервис временно недоступен.';
     const response = jsonError(message.startsWith('Сейчас все места заняты') ? 429 : 502, message);
-    setSessionCookie(response, session.id, ipKey);
+    setSessionCookie(response, session.id, ipKey, requestUsesHttps(request));
     return response;
   }
 }
@@ -342,6 +346,6 @@ export async function DELETE(request: NextRequest) {
   const id = verifySessionCookie(request.cookies.get(SESSION_COOKIE)?.value, ipKey);
   if (id) removeSession(id);
   const response = NextResponse.json({ ok: true }, { headers: { 'Cache-Control': 'no-store' } });
-  response.cookies.set(SESSION_COOKIE, '', { httpOnly: true, secure: process.env.NODE_ENV === 'production', sameSite: 'lax', path: '/', maxAge: 0 });
+  response.cookies.set(SESSION_COOKIE, '', { httpOnly: true, secure: requestUsesHttps(request), sameSite: 'lax', path: '/', maxAge: 0 });
   return response;
 }
