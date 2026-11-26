@@ -53,8 +53,21 @@ export default function Home() {
     setMessages(pending); setTopic(''); setError(''); setNotice(''); setLoading(true); setMood('thinking');
     try {
       const history = messages.map(({ role, content, kind, explanation }) => ({ role, content: kind === 'feedback' ? [content, explanation].filter(Boolean).join('\n') : content }));
-      const response = await fetch('/api/negotiate', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ message: text, country, style, mode, topic: conversationTopic, history }) });
-      const data = await response.json();
+      let response = await fetch('/api/negotiate', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ message: text, country, style, mode, topic: conversationTopic, history }) });
+      let data = await response.json();
+      if (response.status === 202 && typeof data.jobId === 'string') {
+        const jobId = data.jobId as string;
+        let completed = false;
+        for (let attempt = 0; attempt < 240; attempt += 1) {
+          await new Promise(resolve => setTimeout(resolve, 1250));
+          const poll = await fetch(`/api/negotiate?jobId=${encodeURIComponent(jobId)}`, { cache: 'no-store' });
+          const status = await poll.json();
+          if (!poll.ok) throw new Error(status.error || 'Не удалось проверить очередь. Отправьте сообщение ещё раз.');
+          if (status.status === 'error') throw new Error(status.error || 'ИИ сейчас недоступен. Попробуйте ещё раз.');
+          if (status.status === 'done') { data = status.result; completed = true; break; }
+        }
+        if (!completed) throw new Error('Ответ задерживается. Попробуйте отправить сообщение ещё раз.');
+      }
       if (response.status === 410) { setMessages([]); setProgress(0); setRationale('Начните с темы и своей цели переговоров.'); setMood('neutral'); }
       if (!response.ok) throw new Error(data.error || 'Не удалось получить ответ. Попробуйте ещё раз.');
       const assistantMessages: Message[] = mode === 'coach'

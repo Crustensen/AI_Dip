@@ -33,6 +33,8 @@ let gigachatInFlight = 0;
 let gigachatQueue: Array<() => void> = [];
 let gigachatAccessToken = '';
 let gigachatTokenExpiresAt = 0;
+type GigaJob = { sessionId: string; ipKey: string; status: 'pending' | 'done' | 'error'; result?: Record<string, unknown>; error?: string; expiresAt: number };
+const gigachatJobs = new Map<string, GigaJob>();
 
 type Provider = 'gigachat' | 'groq' | 'xai' | 'demo';
 function configuredProvider(): Provider {
@@ -224,6 +226,25 @@ async function modelReply(turns: Turn[], country: Country, style: NegotiationSty
   return isGigaChat ? withGigaChatSlot(execute) : execute();
 }
 
+function finishTurn(session: ReturnType<typeof createSession>, message: string, result: Awaited<ReturnType<typeof modelReply>>) {
+  if (!result) throw new Error('Модель не настроена.');
+  const addedTurns: Turn[] = [{ role: 'user', content: message }];
+  if (session.mode === 'coach' && result.userVersion) {
+    addedTurns.push({ role: 'assistant', content: [result.userVersion, result.explanation].filter(Boolean).join('\n') });
+  }
+  addedTurns.push({ role: 'assistant', content: result.reply });
+  session.turns.push(...addedTurns);
+  session.progress = result.progress;
+  session.rationale = result.rationale;
+  touch(session);
+  return { ...result, demo: configuredProvider() === 'demo' };
+}
+
+setInterval(() => {
+  const now = Date.now();
+  for (const [id, job] of gigachatJobs) if (job.expiresAt < now) gigachatJobs.delete(id);
+}, 60_000).unref();
+
 export async function POST(request: NextRequest) {
   const ipKey = clientIpKey(request);
   if (!checkRateLimit(ipKey)) return jsonError(429, 'Слишком много сообщений. Подождите минуту и попробуйте снова.');
@@ -261,22 +282,38 @@ export async function POST(request: NextRequest) {
   // The server copy is authoritative; client-provided history is used only to detect a stale tab.
   if (data.history.length !== session.turns.length) return jsonError(409, 'Контекст беседы обновился. Обновите страницу и продолжите.');
   if (!checkSessionLimit(session)) return jsonError(429, 'Для этой встречи достигнут лимит сообщений. Начните новые переговоры.');
-  const turns = [...session.turns, { role: 'user' as const, content: data.message.trim() }];
+  const userMessage = data.message.trim();
+  const turns = [...session.turns, { role: 'user' as const, content: userMessage }];
   try {
     if (session.mode === 'coach' && configuredProvider() === 'demo') {
       throw new Error('Языковой тренер требует подключённого ИИ. Добавьте ключ GigaChat в настройки сервера.');
     }
-    const result = (await modelReply(turns, session.country, session.style, session.progress, session.mode, session.topic)) ?? { ...demoReply(session, data.message.trim()), demo: true };
-    const addedTurns: Turn[] = [{ role: 'user', content: data.message.trim() }];
-    if (session.mode === 'coach' && result.userVersion) {
-      addedTurns.push({ role: 'assistant', content: [result.userVersion, result.explanation].filter(Boolean).join('\n') });
+    if (configuredProvider() === 'gigachat') {
+      if (gigachatInFlight >= MAX_GIGACHAT_IN_FLIGHT) return jsonError(429, 'Сейчас все места заняты. Подождите немного и отправьте сообщение ещё раз.');
+      const jobId = randomUUID();
+      const job: GigaJob = { sessionId: session.id, ipKey, status: 'pending', expiresAt: Date.now() + 5 * 60_000 };
+      gigachatJobs.set(jobId, job);
+      // Start or enqueue in the background; the browser polls this short endpoint
+      // so Passenger does not need to keep one HTTP request open for the whole queue.
+      void modelReply(turns, session.country, session.style, session.progress, session.mode, session.topic)
+        .then((modelResult) => {
+          const result = finishTurn(session!, userMessage, modelResult);
+          job.result = result;
+          job.status = 'done';
+          job.expiresAt = Date.now() + 5 * 60_000;
+        })
+        .catch((error: unknown) => {
+          touch(session!);
+          job.error = error instanceof Error ? error.message : 'Сервис временно недоступен.';
+          job.status = 'error';
+          job.expiresAt = Date.now() + 5 * 60_000;
+        });
+      const response = NextResponse.json({ jobId, status: 'pending' }, { status: 202, headers: { 'Cache-Control': 'no-store' } });
+      setSessionCookie(response, session.id, ipKey);
+      return response;
     }
-    addedTurns.push({ role: 'assistant', content: result.reply });
-    session.turns.push(...addedTurns);
-    session.progress = result.progress;
-    session.rationale = result.rationale;
-    touch(session);
-    const response = NextResponse.json({ ...result, demo: configuredProvider() === 'demo' }, { headers: { 'Cache-Control': 'no-store' } });
+    const result = (await modelReply(turns, session.country, session.style, session.progress, session.mode, session.topic)) ?? { ...demoReply(session, userMessage), demo: true };
+    const response = NextResponse.json(finishTurn(session, userMessage, result), { headers: { 'Cache-Control': 'no-store' } });
     setSessionCookie(response, session.id, ipKey);
     return response;
   } catch (error) {
@@ -287,6 +324,17 @@ export async function POST(request: NextRequest) {
     setSessionCookie(response, session.id, ipKey);
     return response;
   }
+}
+
+export async function GET(request: NextRequest) {
+  const ipKey = clientIpKey(request);
+  const sessionId = verifySessionCookie(request.cookies.get(SESSION_COOKIE)?.value, ipKey);
+  const jobId = request.nextUrl.searchParams.get('jobId');
+  const job = jobId ? gigachatJobs.get(jobId) : null;
+  if (!job || !sessionId || job.sessionId !== sessionId || job.ipKey !== ipKey) return jsonError(404, 'Запрос не найден или срок ожидания истёк.');
+  if (job.status === 'pending') return NextResponse.json({ status: 'pending' }, { headers: { 'Cache-Control': 'no-store' } });
+  if (job.status === 'error') return NextResponse.json({ status: 'error', error: job.error }, { headers: { 'Cache-Control': 'no-store' } });
+  return NextResponse.json({ status: 'done', result: job.result }, { headers: { 'Cache-Control': 'no-store' } });
 }
 
 export async function DELETE(request: NextRequest) {
