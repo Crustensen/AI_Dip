@@ -1,0 +1,54 @@
+name: Build Alex23-AI for Sprinthost
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'app/**'
+      - 'lib/**'
+      - 'public/**'
+      - 'package.json'
+      - 'pnpm-lock.yaml'
+      - 'next.config.ts'
+      - 'server.js'
+      - '.github/workflows/sprinthost-build.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install dependencies
+        run: npm install --no-audit --no-fund
+
+      - name: Build production app
+        run: npm run build
+
+      - name: Package app for Sprinthost
+        run: |
+          mkdir -p package
+          cp -a .next package/.next
+          rm -rf package/.next/cache package/.next/types package/.next/trace
+          cp -a public package/public
+          cp -a node_modules package/node_modules
+          cp package.json server.js next.config.ts package/
+          tar -czf alex23-ai-sprinthost.tar.gz -C package .
+
+      - name: Upload deployment package
+        uses: actions/upload-artifact@v4
+        with:
+          name: alex23-ai-sprinthost
+          path: alex23-ai-sprinthost.tar.gz
+          if-no-files-found: error
+          retention-days: 7
