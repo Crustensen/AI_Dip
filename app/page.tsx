@@ -61,7 +61,7 @@ export default function Home() {
         ? [{ role: 'assistant', content: data.userVersion, kind: 'feedback', explanation: data.explanation }, { role: 'assistant', content: data.reply }]
         : [{ role: 'assistant', content: data.reply }];
       setMessages([...pending, ...assistantMessages]);
-      setProgress(data.progress); setRationale(data.rationale); setMood(data.mood); setNotice(data.demo ? 'Демо-режим · добавьте GROQ_API_KEY в настройки Vercel для ответов ИИ.' : '');
+      setProgress(data.progress); setRationale(data.rationale); setMood(data.mood); setNotice(data.demo ? 'Демо-режим · для ответов ИИ подключите GigaChat на сервере.' : '');
     } catch (e) {
       setMessages(messages); setTopic(text); setError(e instanceof Error ? e.message : 'Что-то пошло не так. Попробуйте ещё раз.'); setMood('concerned');
     } finally { setLoading(false); }

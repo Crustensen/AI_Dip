@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { randomUUID } from 'node:crypto';
 import {
   checkRateLimit, checkSessionLimit, createSession, getSession, removeSession,
   SESSION_COOKIE, SESSION_TTL_MS, signSessionCookie, touch, verifySessionCookie,
@@ -24,6 +25,79 @@ const styles: Record<NegotiationStyle, string> = {
 };
 const moods: Mood[] = ['neutral', 'friendly', 'thinking', 'curious', 'concerned', 'happy'];
 const maxBodyBytes = 12_000;
+
+// GigaChat personal access has one generation stream. A process-local FIFO makes
+// the shared-hosting demo predictable for a small classroom group.
+const MAX_GIGACHAT_IN_FLIGHT = 6;
+let gigachatInFlight = 0;
+let gigachatQueue: Array<() => void> = [];
+let gigachatAccessToken = '';
+let gigachatTokenExpiresAt = 0;
+
+type Provider = 'gigachat' | 'groq' | 'xai' | 'demo';
+function configuredProvider(): Provider {
+  const selected = process.env.AI_PROVIDER?.toLowerCase();
+  if (selected === 'gigachat' && process.env.GIGACHAT_AUTH_KEY) return 'gigachat';
+  if (selected === 'groq' && process.env.GROQ_API_KEY) return 'groq';
+  if (selected === 'xai' && process.env.XAI_API_KEY) return 'xai';
+  if (selected === 'demo') return 'demo';
+  if (!selected || selected === 'auto') {
+    if (process.env.GIGACHAT_AUTH_KEY) return 'gigachat';
+    if (process.env.GROQ_API_KEY) return 'groq';
+    if (process.env.XAI_API_KEY) return 'xai';
+  }
+  return 'demo';
+}
+
+async function withGigaChatSlot<T>(work: () => Promise<T>): Promise<T> {
+  if (gigachatInFlight >= MAX_GIGACHAT_IN_FLIGHT) {
+    throw new Error('Сейчас все места заняты. Подождите немного и отправьте сообщение ещё раз.');
+  }
+  gigachatInFlight += 1;
+  if (gigachatInFlight > 1) await new Promise<void>((resolve) => gigachatQueue.push(resolve));
+  try { return await work(); }
+  finally {
+    gigachatInFlight -= 1;
+    const next = gigachatQueue.shift();
+    if (next) next();
+  }
+}
+
+async function getGigaChatToken() {
+  if (gigachatAccessToken && Date.now() < gigachatTokenExpiresAt - 60_000) return gigachatAccessToken;
+  const key = process.env.GIGACHAT_AUTH_KEY;
+  if (!key) throw new Error('Добавьте ключ GigaChat в настройки сервера.');
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 8_000);
+  try {
+    const response = await fetch('https://ngw.devices.sberbank.ru:9443/api/v2/oauth', {
+      method: 'POST', signal: controller.signal,
+      headers: {
+        Authorization: `Basic ${key}`, 'Content-Type': 'application/x-www-form-urlencoded',
+        Accept: 'application/json', 'RqUID': randomUUID(),
+      },
+      body: 'scope=GIGACHAT_API_PERS',
+    });
+    if (!response.ok) {
+      console.error('GigaChat OAuth returned status', response.status);
+      throw new Error(response.status === 401 || response.status === 403
+        ? 'GigaChat не принял ключ авторизации. Проверьте ключ и его тип.'
+        : 'GigaChat временно не выдал токен. Попробуйте ещё раз.');
+    }
+    const payload = await response.json() as { access_token?: unknown; expires_at?: unknown };
+    if (typeof payload.access_token !== 'string' || !payload.access_token) throw new Error('GigaChat вернул неверный токен.');
+    gigachatAccessToken = payload.access_token;
+    // GigaChat returns expires_at as Unix seconds; tolerate milliseconds too.
+    const expiryValue = typeof payload.expires_at === 'number' ? payload.expires_at : 0;
+    const expiry = expiryValue ? (expiryValue < 1_000_000_000_000 ? expiryValue * 1000 : expiryValue) : Date.now() + 30 * 60_000;
+    gigachatTokenExpiresAt = expiry > Date.now() + 60_000 ? expiry : Date.now() + 30 * 60_000;
+    return gigachatAccessToken;
+  } catch (error) {
+    if (error instanceof Error && (error.message.startsWith('GigaChat') || error.message.startsWith('Добавьте'))) throw error;
+    console.error('GigaChat OAuth request failed');
+    throw new Error('Не удалось подключиться к GigaChat. Проверьте доступ сервера к API и сертификаты.');
+  } finally { clearTimeout(timeout); }
+}
 
 function clientIpKey(request: NextRequest) {
   // Vercel supplies x-real-ip; the first forwarded address is only a portable fallback.
@@ -97,30 +171,38 @@ function clampResult(value: unknown, previousProgress: number) {
 }
 
 async function modelReply(turns: Turn[], country: Country, style: NegotiationStyle, progress: number, mode: AppMode, topic: ConversationTopic) {
-  const isGroq = Boolean(process.env.GROQ_API_KEY);
-  const apiKey = process.env.GROQ_API_KEY || process.env.XAI_API_KEY;
-  if (!apiKey) return null;
-  const baseUrl = (process.env.AI_BASE_URL || (isGroq ? 'https://api.groq.com/openai/v1' : process.env.XAI_BASE_URL || 'https://api.x.ai/v1')).replace(/\/$/, '');
-  const model = process.env.AI_MODEL || (isGroq ? 'openai/gpt-oss-20b' : process.env.XAI_MODEL || 'grok-3-mini');
+  const provider = configuredProvider();
+  if (provider === 'demo') return null;
+  const isGroq = provider === 'groq';
+  const isGigaChat = provider === 'gigachat';
+  const apiKey = isGigaChat ? '' : provider === 'groq' ? process.env.GROQ_API_KEY : process.env.XAI_API_KEY;
+  const baseUrl = (isGigaChat ? 'https://api.giga.chat/v1' : process.env.AI_BASE_URL || (isGroq ? 'https://api.groq.com/openai/v1' : process.env.XAI_BASE_URL || 'https://api.x.ai/v1')).replace(/\/$/, '');
+  const model = isGigaChat ? process.env.GIGACHAT_MODEL || 'GigaChat-2' : process.env.AI_MODEL || (isGroq ? 'openai/gpt-oss-20b' : process.env.XAI_MODEL || 'grok-3-mini');
   const system = mode === 'coach'
     ? `Ты — Алекс, доброжелательный преподаватель языка. Страна/язык обучения: ${countries[country].name}, ${countries[country].language}. Тема урока: ${coachTopics[topic]}. Тренерские ответы, объяснение и перевод должны быть только на изучаемом языке; исключение — если нужно понять русское сообщение, поле userVersion содержит только его перевод на изучаемый язык, а explanation оставь пустым. Сначала определи язык сообщения ученика. Если оно написано по-русски, переведи его на изучаемый язык в userVersion, не меняя смысл. Если оно написано на изучаемом языке, исправь орфографию, лексику и грамматику, сохрани смысл и стиль ученика; верни улучшенный вариант в userVersion, а в explanation коротко и мягко объясни исправления на изучаемом языке. Если ошибок нет, повтори исходную фразу и похвали кратко на изучаемом языке. Затем ответь на смысл сообщения в reply и задай простой вопрос, чтобы продолжить беседу. Держись темы «${coachTopics[topic]}». Если ученик уходит от неё, мягко напомни тему на изучаемом языке и задай связанный вопрос. Не используй русский нигде в reply, explanation или rationale. Не проси персональные данные. Возвращай только один JSON по схеме; progress оставь 0, mood подбери по ситуации.`
     : `Ты — Алекс, учебный симулятор дипломатического собеседника, представляющий ${countries[country].name}. Веди реалистичные, уважительные учебные переговоры. Стиль: ${styles[style]}. И reply, и rationale пиши только на языке: ${countries[country].language}. Контекст страны — ориентир для моделирования позиции государства, а не утверждение о характере его жителей. Не выдавай себя за реального чиновника и не представляй вымышленные факты как актуальную официальную позицию. При сомнении уточняй условия. Не проси личные данные, имена или контакты; если пользователь делится ими, не повторяй. Оценивай сближение позиций от 0 до 100 по достижению исходной цели и конкретности взаимных договорённостей; прогресс обычно должен быть монотонным. Текущий прогресс: ${progress}%. userVersion и explanation должны быть пустыми строками. Ответь строго одним JSON-объектом по заданной схеме. mood — соответствующая эмоция.`;
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 25_000);
-  try {
+  const execute = async () => {
+   const controller = new AbortController();
+   // Keep upstream waits short: shared hosting has tight process and request limits.
+   const timeout = setTimeout(() => controller.abort(), 18_000);
+   try {
+    const token = isGigaChat ? await getGigaChatToken() : apiKey;
     const response = await fetch(`${baseUrl}/chat/completions`, {
       method: 'POST', signal: controller.signal,
-      headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' },
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        model, temperature: 0.7, max_tokens: 700,
-        messages: [{ role: 'system', content: system }, ...turns.slice(-16).map(turn => ({ role: turn.role, content: turn.content }))],
-        response_format: { type: 'json_schema', json_schema: { name: 'conversation_turn', strict: true, schema: outputSchema() } },
+        model, temperature: 0.7, max_tokens: 450,
+        ...(isGroq && model.startsWith('openai/gpt-oss-') ? { reasoning_effort: 'low' } : {}),
+        messages: [{ role: 'system', content: system }, ...turns.slice(-10).map(turn => ({ role: turn.role, content: turn.content }))],
+        response_format: isGigaChat
+          ? { type: 'json_schema', schema: outputSchema(), strict: true }
+          : { type: 'json_schema', json_schema: { name: 'conversation_turn', strict: true, schema: outputSchema() } },
       }),
     });
     if (!response.ok) {
       const status = response.status;
-      console.error(`${isGroq ? 'Groq' : 'xAI'} API returned status`, status);
-      throw new Error(status === 429 ? 'Сервис занят. Подождите немного и попробуйте ещё раз.' : 'ИИ сейчас недоступен. Попробуйте ещё раз через минуту.');
+      console.error(`${provider} API returned status`, status);
+      throw new Error(status === 429 ? 'Сервис занят. Подождите немного и попробуйте ещё раз.' : isGigaChat && (status === 401 || status === 403) ? 'GigaChat отклонил токен. Проверьте ключ авторизации.' : 'ИИ сейчас недоступен. Попробуйте ещё раз через минуту.');
     }
     const payload: unknown = await response.json();
     const content = (payload as { choices?: { message?: { content?: unknown } }[] })?.choices?.[0]?.message?.content;
@@ -131,13 +213,15 @@ async function modelReply(turns: Turn[], country: Country, style: NegotiationSty
     if (mode === 'coach' && !result.userVersion) throw new Error('ИИ не подготовил исправление или перевод. Попробуйте ещё раз.');
     return result;
   } catch (error) {
-    if (error instanceof Error && (error.name === 'AbortError' || error.message.startsWith('Сервис') || error.message.startsWith('ИИ') || error.message.startsWith('Языковой тренер'))) {
+    if (error instanceof Error && (error.name === 'AbortError' || error.message.startsWith('Сервис') || error.message.startsWith('ИИ') || error.message.startsWith('Языковой тренер') || error.message.startsWith('GigaChat') || error.message.startsWith('Добавьте ключ GigaChat'))) {
       if (error.name === 'AbortError') throw new Error('Ответ занимает слишком много времени. Попробуйте ещё раз.');
       throw error;
     }
-    console.error(`${isGroq ? 'Groq' : 'xAI'} API request failed`);
+    console.error(`${provider} API request failed`);
     throw new Error('Не удалось связаться с ИИ. Попробуйте ещё раз через минуту.');
-  } finally { clearTimeout(timeout); }
+   } finally { clearTimeout(timeout); }
+  };
+  return isGigaChat ? withGigaChatSlot(execute) : execute();
 }
 
 export async function POST(request: NextRequest) {
@@ -179,8 +263,8 @@ export async function POST(request: NextRequest) {
   if (!checkSessionLimit(session)) return jsonError(429, 'Для этой встречи достигнут лимит сообщений. Начните новые переговоры.');
   const turns = [...session.turns, { role: 'user' as const, content: data.message.trim() }];
   try {
-    if (session.mode === 'coach' && !(process.env.GROQ_API_KEY || process.env.XAI_API_KEY)) {
-      throw new Error('Языковой тренер требует подключённого ИИ. Добавьте GROQ_API_KEY в настройках Vercel.');
+    if (session.mode === 'coach' && configuredProvider() === 'demo') {
+      throw new Error('Языковой тренер требует подключённого ИИ. Добавьте ключ GigaChat в настройки сервера.');
     }
     const result = (await modelReply(turns, session.country, session.style, session.progress, session.mode, session.topic)) ?? { ...demoReply(session, data.message.trim()), demo: true };
     const addedTurns: Turn[] = [{ role: 'user', content: data.message.trim() }];
@@ -192,13 +276,14 @@ export async function POST(request: NextRequest) {
     session.progress = result.progress;
     session.rationale = result.rationale;
     touch(session);
-    const response = NextResponse.json({ ...result, demo: !(process.env.GROQ_API_KEY || process.env.XAI_API_KEY) }, { headers: { 'Cache-Control': 'no-store' } });
+    const response = NextResponse.json({ ...result, demo: configuredProvider() === 'demo' }, { headers: { 'Cache-Control': 'no-store' } });
     setSessionCookie(response, session.id, ipKey);
     return response;
   } catch (error) {
     // Keep the session alive so a transient provider error can be retried.
     touch(session);
-    const response = jsonError(502, error instanceof Error ? error.message : 'Сервис временно недоступен.');
+    const message = error instanceof Error ? error.message : 'Сервис временно недоступен.';
+    const response = jsonError(message.startsWith('Сейчас все места заняты') ? 429 : 502, message);
     setSessionCookie(response, session.id, ipKey);
     return response;
   }

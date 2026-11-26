@@ -26,7 +26,8 @@ const processSecret = randomBytes(32).toString('hex');
 export const SESSION_COOKIE = 'vd_session';
 export const SESSION_TTL_MS = 10 * 60 * 1000;
 const RATE_WINDOW_MS = 60 * 1000;
-const MAX_REQUESTS_PER_MINUTE = 12;
+// Six classroom devices may share one school IP address.
+const MAX_REQUESTS_PER_MINUTE = 60;
 const MAX_REQUESTS_PER_SESSION = 40;
 
 function secret() {
