@@ -223,7 +223,18 @@ async function modelReply(turns: Turn[], country: Country, style: NegotiationSty
       if (error.name === 'AbortError') throw new Error('Ответ занимает слишком много времени. Попробуйте ещё раз.');
       throw error;
     }
-    console.error(`${provider} API request failed`);
+    if (error instanceof Error && error.message.startsWith('Не удалось подключиться к GigaChat')) throw error;
+    if (error instanceof Error && error.message === 'Неверный формат ответа модели.') {
+      console.error(`${provider} returned an invalid structured response`);
+      throw new Error('ИИ ответил в неожиданном формате. Повторите сообщение.');
+    }
+    const causeCode = error instanceof Error
+      ? (error as Error & { cause?: { code?: unknown } }).cause?.code
+      : undefined;
+    console.error(`${provider} API request failed`, error instanceof Error ? error.name : 'UnknownError', causeCode || 'no-cause-code');
+    if (causeCode === 'SELF_SIGNED_CERT_IN_CHAIN' || causeCode === 'UNABLE_TO_VERIFY_LEAF_SIGNATURE') {
+      throw new Error('Node.js не доверяет сертификату GigaChat. Проверьте NODE_EXTRA_CA_CERTS в настройке Passenger.');
+    }
     throw new Error('Не удалось связаться с ИИ. Попробуйте ещё раз через минуту.');
    } finally { clearTimeout(timeout); }
   };
