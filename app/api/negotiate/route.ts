@@ -160,19 +160,33 @@ function demoReply(session: ReturnType<typeof createSession>, message: string) {
       : collaborative ? 'Появились общие предложения; следующий шаг — уточнить взаимные обязательства.' : 'Уточняем интересы сторон и ищем точки для предметного компромисса.';
   return { reply: localizedReply, progress, rationale, mood, userVersion: '', explanation: '' };
 }
-function clampResult(value: unknown, previousProgress: number) {
+function clampResult(value: unknown, previousProgress: number, country: Country) {
   if (!value || typeof value !== 'object') throw new Error('Неверный формат ответа модели.');
   const result = value as Record<string, unknown>;
-  if (typeof result.reply !== 'string' || !result.reply.trim() || result.reply.length > 4000 ||
-      !Number.isFinite(result.progress) || typeof result.progress !== 'number' ||
-      typeof result.rationale !== 'string' || !result.rationale.trim() || result.rationale.length > 400 ||
-      typeof result.mood !== 'string' || !moods.includes(result.mood as Mood) ||
-      typeof result.userVersion !== 'string' || result.userVersion.length > 1500 ||
-      typeof result.explanation !== 'string' || result.explanation.length > 1000) throw new Error('Неверный формат ответа модели.');
+  if (typeof result.reply !== 'string' || !result.reply.trim() || result.reply.length > 4000) {
+    throw new Error('Неверный формат ответа модели.');
+  }
+  // Some GigaChat turns omit a secondary field despite returning valid JSON.
+  // Keep the conversation usable and safely default optional presentation fields.
+  const fallbackRationale: Record<Country, string> = {
+    belarus: 'Уточняем позиции и ищем следующий шаг к договорённости.',
+    usa: 'We are clarifying positions and looking for the next step toward agreement.',
+    finland: 'Selvennämme osapuolten näkemyksiä ja etsimme seuraavaa askelta kohti sopimusta.',
+    uk: 'We are clarifying positions and looking for the next step toward agreement.',
+  };
+  const progress = typeof result.progress === 'number' && Number.isFinite(result.progress)
+    ? result.progress : previousProgress;
+  const rationale = typeof result.rationale === 'string' && result.rationale.trim().length <= 400
+    ? result.rationale.trim() : fallbackRationale[country];
+  const mood = typeof result.mood === 'string' && moods.includes(result.mood as Mood)
+    ? result.mood as Mood : 'neutral';
+  const userVersion = typeof result.userVersion === 'string' && result.userVersion.length <= 1500
+    ? result.userVersion.trim() : '';
+  const explanation = typeof result.explanation === 'string' && result.explanation.length <= 1000
+    ? result.explanation.trim() : '';
   return {
-    reply: result.reply.trim(), progress: Math.min(100, Math.max(previousProgress, Math.round(result.progress))),
-    rationale: result.rationale.trim(), mood: result.mood as Mood,
-    userVersion: result.userVersion.trim(), explanation: result.explanation.trim(),
+    reply: result.reply.trim(), progress: Math.min(100, Math.max(previousProgress, Math.round(progress))),
+    rationale, mood, userVersion, explanation,
   };
 }
 
@@ -215,7 +229,7 @@ async function modelReply(turns: Turn[], country: Country, style: NegotiationSty
     if (typeof content !== 'string') throw new Error('ИИ вернул неожиданный ответ. Попробуйте ещё раз.');
     let parsed: unknown;
     try { parsed = JSON.parse(content); } catch { throw new Error('ИИ вернул неожиданный ответ. Попробуйте ещё раз.'); }
-    const result = clampResult(parsed, progress);
+    const result = clampResult(parsed, progress, country);
     if (mode === 'coach' && !result.userVersion) throw new Error('ИИ не подготовил исправление или перевод. Попробуйте ещё раз.');
     return result;
   } catch (error) {
